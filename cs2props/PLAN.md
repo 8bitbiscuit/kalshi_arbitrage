@@ -179,6 +179,35 @@ scores, team or player based, with per-map strength; expected closeness and blow
 form (100-map KPR, kill share, team round share); tier (a feature again since December, see below); a win-chance gap; fitting the stat as a ratio to the
 player's own average (it fixes top-decile headshots, +0.34 to +0.18, but shifts the bias to the bottom decile).
 
+### December 2026: nine features, a two-map factor, event tier
+
+Measured before switching, on every bo3.gg series from October 2023 to December 2026 (183,958 player-series).
+Each variant was trained on the oldest 70% of a window and scored on its newest 15%, all with the same
+settings (Poisson, 0.05, 15 leaves). Each cell is the change in kills MAE against the 13-feature model,
+paired per match, with its 95% band. Refitting alone moves MAE by about 0.005, so smaller gaps are noise.
+
+| Kills MAE | Sep-Dec 2026 (26,122 rows) | Apr-Jul 2026 (20,540 rows) |
+|---|---|---|
+| 13 features (before) | 6.072 | 6.106 |
+| 9 features, old map factor, no tier | +0.013 ± 0.008 | +0.005 ± 0.007 |
+| 9 features, two-map factor, no tier | +0.017 ± 0.009 | +0.018 ± 0.009 |
+| **In use: two-map factor and tier** | **+0.030 ± 0.010** | **+0.027 ± 0.013** |
+| No map factor at all | +0.050 ± 0.013 | +0.051 ± 0.014 |
+| All-time KPR ÷ 20-map KPR in place of a map factor | -0.000 ± 0.009 | +0.007 ± 0.011 |
+| Two-map factor plus that ratio | +0.007 ± 0.009 | +0.006 ± 0.010 |
+| Two-map strength against the player's all-time KPR, plus that ratio | -0.002 ± 0.009 | +0.006 ± 0.010 |
+
+Headshots (3.869 and 3.849 before) moved by 0.007 or less in every row but the two without long-run
+information (+0.014 to +0.016).
+
+- **The old map factor worked as long-run form, not as maps.** It set all-time per-map KPR against the last
+  20 maps, so it carried the player's all-time level. A ratio of all-time to 20-map KPR does as well with no
+  maps in it. On top of that ratio, how good the player is on the two likeliest maps adds nothing measurable.
+  Narrowing the factor to two maps is what cost most of the accuracy.
+- **The two-map guess** from both teams' last 15 maps names 45% of the maps played as maps 1 and 2. For QUAZAR
+  vs NAVI Junior on 2026-12-20 it named Mirage and Cache, as PickFinder's Maps tab did.
+- **Tier** made no consistent difference (-0.005 to +0.013 depending on window and features), as in November.
+
 ## 4. Current lines
 
 All verified live on 2026-10-30, no login or browser needed:
