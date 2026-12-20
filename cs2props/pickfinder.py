@@ -239,8 +239,8 @@ def discover(player):
         driver = get.driver
         driver.get(f"{SITE}/players/cs2/{pid}")
         driver.execute_script(RECORD_JS)
-        input("In the Firefox window: choose 'Maps 1-2 Kills', open the Prop History panel and wait until its\n"
-              "cards show. Then press Enter here. ")
+        input("In the Firefox window: choose 'Maps 1-2 Kills' and open the Prop History panel, then the Role and\n"
+              "Maps tabs, waiting each time until the panel has filled. Then press Enter here. ")
         calls = {c["url"]: c for c in driver.execute_script("return window.__pf || []")}
         # Requests made while the page first loaded, before recording began: fetch them again.
         loaded = driver.execute_script("return performance.getEntriesByType('resource').filter(e => "
@@ -263,9 +263,10 @@ def discover(player):
             with open(f"{DEBUG_DIR}/call_{i:02d}.json", "w") as f:
                 json.dump(c, f)
             text = json.dumps(c["body"])
-            has_line = '"line' in text
-            print(f"call_{i:02d}.json  {len(text):>8} bytes  has 'line': {has_line!s:5}  {c['url']}")
-    print("Send the call_*.json whose response holds the past lines (look for 'line' and the actual results).")
+            has_line, has_map = '"line' in text, "Mirage" in text
+            print(f"call_{i:02d}.json  {len(text):>8} bytes  has 'line': {has_line!s:5}  has 'Mirage': {has_map!s:5}  "
+                  f"{c['url']}")
+    print("Send every call_*.json: Prop History's past lines carry 'line'; the Maps and Role tabs name the maps.")
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@
 
 Re-run it any time (e.g. daily before predicting): it resumes from the newest match already saved,
 re-checking the last two days for late box scores. Ctrl-C is safe; only whole matches are written.
+It then saves bo3.gg's scheduled matches and their event tier (a model feature) to data/upcoming.csv.
 """
 import csv
 import datetime as dt
@@ -15,7 +16,7 @@ import time
 import requests
 
 API = "https://api.bo3.gg/api/v1/matches"
-OUT = "data/maps.csv"
+OUT, UPCOMING = "data/maps.csv", "data/upcoming.csv"
 CS2_LAUNCH = "2023-09-27"
 FIELDS = ["match_id", "start_date", "tier", "bo_type", "game_id", "map_number", "map_name", "rounds",
           "team_id", "team_name", "opp_id", "player_id", "nickname", "win",
@@ -99,7 +100,24 @@ def main(since=None):
             print(f"{offset}/{page['total']['count']} matches scanned, up to {page['results'][-1]['start_date'][:10]}"
                   if page["results"] else "done")
             if not page["results"] or offset >= page["total"]["count"]:
-                return
+                break
+    save_upcoming()
+
+
+def save_upcoming():
+    """bo3.gg's scheduled and live matches with their event tier, which predict looks each line's match up in."""
+    rows, offset = [], 0
+    while True:
+        page = get(**{"page[limit]": 100, "page[offset]": offset, "filter[matches.status][in]": "upcoming,current",
+                      "filter[matches.discipline_id][eq]": 1})
+        rows += [(m["start_date"], m.get("tier"), m["team1_id"], m["team2_id"]) for m in page["results"]
+                 if None not in (m.get("team1_id"), m.get("team2_id"))]  # skips matches whose teams aren't decided
+        offset += len(page["results"])
+        if not page["results"] or offset >= page["total"]["count"]:
+            break
+    with open(UPCOMING, "w", newline="") as f:
+        csv.writer(f).writerows([("start_date", "tier", "team1_id", "team2_id")] + rows)
+    print(f"{len(rows)} scheduled matches with their event tier saved to {UPCOMING}")
 
 
 if __name__ == "__main__":

@@ -27,13 +27,14 @@ MAPS_CSV, LINES_CSV, PICKS_CSV = "data/maps.csv", "data/lines.csv", "data/picks.
 PROPS_CSV, BACKTEST_CSV, CAL_JOBLIB = "data/prop_history.csv", "data/backtest.csv", "data/calibration.joblib"
 MIN_CAL_LINES = 300  # graded lines from earlier months needed before a month gets a calibrated score
 STATS = ("kills", "headshots")
-FEATURES = ["kills_l20", "kills_l5", "headshots_l20", "hs_pct", "kpr", "adr_l20", "kast_l20", "rounds_l20",
-            "maps_played", "map_factor", "win_prob", "elo_opp", "sched_gap"]
-# Rows lacking these are skipped (fewer than 5 maps of history). Other features may be NaN (e.g. a
-# missing ADR); scikit-learn trees handle NaN natively.
+FEATURES = ["kills_l20", "headshots_l20", "hs_pct", "kpr", "map_factor", "win_prob", "elo_opp", "sched_gap", "tier"]
+# Rows lacking these are skipped (fewer than 5 maps of history). Other features may be NaN (e.g. an unknown
+# tier); scikit-learn trees handle NaN natively.
 NEED = {"kills": ["kills_l20", "kpr", "map_factor"], "headshots": ["kills_l20", "kpr", "map_factor", "hs_pct"]}
 PRIOR_ROUNDS = 100   # shrink a player's per-map KPR toward their recent KPR by this many rounds
-POOL = 15            # a team's last 15 maps stand in for the unknown veto
+POOL = 15            # the maps both teams played most in their last 15 stand in for the unknown veto
+TIERS = {"s": 0, "a": 1, "b": 2, "c": 3, "d": 4}  # bo3.gg's event tiers; S (Majors, IEM, BLAST) is above A
+UPCOMING_CSV = "data/upcoming.csv"  # bo3.gg's scheduled matches and their tier, saved by history
 DEFAULT_ODDS = -119  # lines without a price (PrizePicks): breakeven 54.3%, about a 5/6-pick flex entry
 # The books predict shows picks for. The rest (Sleeper, PickFinder's other apps) are still fetched, archived and
 # backtested, and their lines on the same prop are listed next to each pick (other_books).
@@ -79,11 +80,9 @@ def player_state(df, maps, ts):
                                          allow_exact_matches=False).opp_elo.fillna(1500.0).to_numpy())
     g = df.groupby("player_id")
     st = df[["player_id", "start_date"]].copy()
-    for col, n in [("kills", 20), ("kills", 5), ("headshots", 20), ("rounds", 20), ("adr", 20), ("kast", 20),
-                   ("opp_elo", 20)]:
-        st[f"{col}_l{n}"] = g[col].transform(lambda s: s.rolling(n, min_periods=min(n, 5)).mean())
+    for col in ("kills", "headshots", "rounds", "opp_elo"):
+        st[f"{col}_l20"] = g[col].transform(lambda s: s.rolling(20, min_periods=5).mean())
     st["hs_pct"] = st.headshots_l20 / st.kills_l20
-    st["maps_played"] = np.minimum(g.cumcount() + 1, 100)  # capped: a thin-history flag, not a calendar proxy
     for m in maps:  # all-time kills and rounds on each map
         on = df.map_name == m
         st[f"k_{m}"] = df.kills.where(on, 0).groupby(df.player_id).cumsum()
@@ -126,13 +125,16 @@ def features(q, df):
         f = pd.merge_asof(f, right, on="start_date", by=by, allow_exact_matches=False)
     f["kpr"] = f.kills_l20 / f.rounds_l20
 
-    # Expected KPR on the maps these two teams tend to play, relative to the player's overall KPR.
+    # The player's KPR on the two maps most likely to be played (the two both teams played most in their last
+    # POOL maps), relative to their overall KPR. Ties go to the map first in alphabetical order.
     col = lambda p: np.nan_to_num(f[[f"{p}{m}" for m in maps]].to_numpy(float))  # noqa: E731
     w = col("pool_") + col("opp_pool_")
     kpr = f.kpr.to_numpy()[:, None]
     map_kpr = (col("k_") + PRIOR_ROUNDS * kpr) / (col("r_") + PRIOR_ROUNDS)
+    top2 = np.argsort(-w, axis=1, kind="stable")[:, :2]
     with np.errstate(invalid="ignore", divide="ignore"):
-        f["map_factor"] = np.where(w.sum(1) > 0, (w * map_kpr).sum(1) / w.sum(1) / kpr[:, 0], 1.0)
+        f["map_factor"] = np.where(w.sum(1) > 0, np.take_along_axis(map_kpr, top2, 1).mean(1) / kpr[:, 0], 1.0)
+    f["tier"] = f["tier"].astype(str).str.lower().map(TIERS) if "tier" in f else np.nan
     f["elo_opp"] = f.elo_opp.fillna(1500.0)
     f["win_prob"] = 1 / (1 + 10 ** ((f.elo_opp - f.elo.fillna(1500.0)) / 400))
     # Is today's opponent tougher than the ones behind the player's 20-map averages? Without it, a player who
@@ -146,8 +148,9 @@ def series(df):
     """(match, player) rows for best-of-3/5 series where the player played maps 1 and 2."""
     d = df[(df.bo_type >= 3) & df.map_number.isin([1, 2])]
     s = d.groupby(["match_id", "player_id"]).agg(
-        start_date=("start_date", "first"), team_id=("team_id", "first"), opp_id=("opp_id", "first"),
-        n=("map_number", "nunique"), kills_m12=("kills", "sum"), headshots_m12=("headshots", "sum"))
+        start_date=("start_date", "first"), tier=("tier", "first"), team_id=("team_id", "first"),
+        opp_id=("opp_id", "first"), n=("map_number", "nunique"), kills_m12=("kills", "sum"),
+        headshots_m12=("headshots", "sum"))
     return s[s.n == 2].drop(columns="n").reset_index()
 
 
@@ -309,16 +312,21 @@ def picks(out):
     return out
 
 
-def score(lines, df, bundles, cal=None):
+def score(lines, df, bundles, cal=None, tiers=None):
     """Projection, P(over/under), edge and pick for maps 1-2 kill/headshot lines (start_time = as-of time).
-    `cal` (from fit_calibration) maps the model's P(over) onto what happened against real lines."""
+    `cal` (from fit_calibration) maps the model's P(over) onto what happened against real lines. Lines without
+    a `tier` get their match's from `tiers` ({frozenset of the two bo3.gg team ids: tier}), else the tier of
+    the team's last match."""
     lines = lines[lines.stat.isin(STATS) & (lines.maps.astype(str) == "1-2")].reset_index(drop=True)
     lines["start_date"] = pd.to_datetime(lines.start_time, utc=True, format="ISO8601").fillna(pd.Timestamp.now(tz="UTC"))
     lines = resolve(lines, df).reset_index(names="line_idx")
     # Unmatched opponent names get NO DATA rather than being scored as an average team.
     known = lines[lines.player_id.notna() & (lines.opp_id != -1)].astype({"player_id": int, "team_id": int, "opp_id": int})
-    f = features(known[["line_idx", "player_id", "team_id", "opp_id", "start_date"]], df)
-    out = lines.merge(f[["line_idx"] + FEATURES], on="line_idx", how="left")
+    if "tier" not in known:
+        last = df.drop_duplicates("team_id", keep="last").set_index("team_id").tier
+        known["tier"] = [(tiers or {}).get(frozenset(p), last.get(p[0])) for p in zip(known.team_id, known.opp_id)]
+    f = features(known[["line_idx", "player_id", "team_id", "opp_id", "start_date", "tier"]], df)
+    out = lines.drop(columns="tier", errors="ignore").merge(f[["line_idx"] + FEATURES], on="line_idx", how="left")
     out["elo_win_prob"] = out.win_prob
     if "market_win_prob" in out:  # the market's moneyline (PickFinder, via lines or pickfinder history) replaces our Elo
         out["win_prob"] = pd.to_numeric(out.market_win_prob, errors="coerce").fillna(out.win_prob)
@@ -355,7 +363,9 @@ def predict(lines_csv=LINES_CSV, maps_csv=MAPS_CSV):
     # Only a calibration of these features and this kind of model applies; any other is stale.
     same = (saved.get("features"), saved.get("kind")) == (FEATURES, bundles["kills"]["metrics"]["model"])
     cal = saved.get("cal") if same else None
-    out = score(pd.read_csv(lines_csv), df, bundles, cal)
+    up = pd.read_csv(UPCOMING_CSV) if os.path.exists(UPCOMING_CSV) else None
+    tiers = {} if up is None else {frozenset(p): t for *p, t in zip(up.team1_id, up.team2_id, up.tier)}
+    out = score(pd.read_csv(lines_csv), df, bundles, cal, tiers)
     out["other_books"] = other_books(out)
     # The chance the player's team wins the series, our Elo's and the market's: what PickFinder shows as Implied
     # Win %. The model itself uses the chance to win a map (win_prob), from which a best of 3 is p^2 (3 - 2p).
@@ -375,6 +385,9 @@ def predict(lines_csv=LINES_CSV, maps_csv=MAPS_CSV):
     market = scored & (out.market_win_prob.notna() if "market_win_prob" in out else False)
     print(f"Win chance: the market's moneyline on {market.sum()} of {scored.sum()} scored lines, our Elo on the rest "
           "(elo_win and market_win are chances to win the series, like PickFinder's Implied Win %).")
+    listed = scored & np.array([frozenset(p) in tiers for p in zip(out.team_id, out.opp_id)], bool)
+    print(f"Event tier: bo3.gg's schedule ({UPCOMING_CSV}, saved by history) on {listed.sum()} of {scored.sum()} scored "
+          "lines, the team's last match on the rest.")
     print(f"P(over/under) calibrated on real past lines ({CAL_JOBLIB}): {describe_calibration(cal)}" if cal else
           f"P(over/under) NOT calibrated on real lines: run backtest first (it writes {CAL_JOBLIB}).")
 
@@ -452,7 +465,7 @@ def backtest(props_csv=PROPS_CSV, kind=MODEL, maps_csv=MAPS_CSV):
     props = props[props.stat.isin(STATS) & (props.maps.astype(str) == "1-2")].reset_index(drop=True)
     props["start_date"] = pd.to_datetime(props.start_time, utc=True, format="ISO8601")
     props = resolve(props.dropna(subset=["start_date"]).reset_index(drop=True), df)
-    res = series(df)[["player_id", "opp_id", "start_date", "kills_m12", "headshots_m12"]]
+    res = series(df)[["player_id", "opp_id", "start_date", "tier", "kills_m12", "headshots_m12"]]
     res = res.rename(columns={"start_date": "match_start"}).astype({"player_id": float, "opp_id": int})
     props = pd.merge_asof(props.sort_values("start_date"), res.sort_values("match_start"), left_on="start_date",
                           right_on="match_start", by=["player_id", "opp_id"], direction="nearest",

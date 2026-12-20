@@ -68,13 +68,30 @@ def test_load_drops_incomplete_box_scores(tmp_path):
     assert model.series(kept).match_id.tolist().count(0) == 0  # match 0 lost maps 1-2, so no label
 
 
+def test_map_factor_takes_the_two_likeliest_maps():
+    df = fake_maps(200)  # every series opens on Nuke then Ancient; map 3 is Inferno or Mirage
+    df["map_name"] = df.map_number.map({1: "de_nuke", 2: "de_ancient"}).fillna(
+        df.game_id.mod(2).map({0: "de_inferno", 1: "de_mirage"}))
+    good = ((df.player_id == 0) & (df.map_name == "de_nuke")) | ((df.player_id == 1) & (df.map_number == 3))
+    df.loc[good, "kills"] *= 2  # max is twice as good on Nuke, p1 on the maps that only come up third
+    s = model.features(model.series(df), df).query("match_id > 100")
+    assert s[s.player_id == 0].map_factor.mean() > 1.05 and s[s.player_id == 1].map_factor.mean() < 0.9
+    assert set(s.tier) == {model.TIERS["b"]}
+
+
 def test_train_then_predict(tmp_path, monkeypatch):
+    from cs2props import history
     monkeypatch.chdir(tmp_path)
     (tmp_path / "data").mkdir()
     fake_maps(400).to_csv("data/maps.csv", index=False)
     model.compare()  # both model kinds still fit on the same split
     model.train()
     when = "2026-01-01T00:00:00Z"
+    schedule = dict(results=[dict(start_date=when, tier="s", team1_id=3, team2_id=0),  # Delta vs Alpha
+                             dict(start_date=when, tier="a", team1_id=1, team2_id=None)],  # opponent not decided
+                    total=dict(count=2))
+    monkeypatch.setattr(history, "get", lambda **params: schedule)
+    history.save_upcoming()
     pd.DataFrame([  # the book calls player 'max' "MaxOff" and the team "Team Alpha Esports"
         dict(book="prizepicks", player="MaxOff", team="Team Alpha Esports", opponent="Delta", stat="kills", maps="1-2",
              line=30.5, start_time=when, market_win_prob=0.3),
@@ -101,6 +118,8 @@ def test_train_then_predict(tmp_path, monkeypatch):
     assert picks.loc[("maxoff", "headshots"), "pick"] == "UNDER"    # ~20 expected vs 25.5
     assert picks.loc[("nobody", "kills"), "pick"] == "NO DATA"
     assert picks.loc[("p1", "kills"), "matched"] == "p1 (Alpha Gaming)"
+    assert picks.loc[("MaxOff", "kills"), "tier"] == model.TIERS["s"]  # from bo3.gg's schedule
+    assert picks.loc[("p1", "kills"), "tier"] == model.TIERS["b"]      # unlisted: Charlie's last match
     assert ("p7", "kills") not in picks.index                        # maps 1-3 is not modelled
     one = pd.DataFrame(dict(player_id=0.0, opp_id=3, stat="kills", maps="1-2", book=["prizepicks", "sleeper"],
                             line=[30.5, 31.0]))  # a slate of a single prop

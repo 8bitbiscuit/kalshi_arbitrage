@@ -61,18 +61,22 @@ The same things PickFinder shows in the screenshots, built so nothing from the p
 
 | Feature | Meaning | Screenshot equivalent |
 |---|---|---|
-| `kills_l5`, `kills_l20`, `headshots_l20` | Average per map over the last 5 / 20 maps | L5 / L10 / L15 averages |
-| `kpr`, `rounds_l20` | Kills per round; average rounds per map (close games mean more rounds, more kills) | KPR in Map Stats |
+| `kills_l20`, `headshots_l20` | Average per map over the last 20 maps | L10 / L15 averages |
+| `kpr` | Kills per round over the last 20 maps | KPR in Map Stats |
 | `hs_pct` | Headshots / kills over the last 20 maps | HS % |
-| `adr_l20`, `kast_l20` | Damage per round, KAST | K/D, rating |
-| `map_factor` | Player's KPR on each map (shrunk toward overall KPR with a 100-round prior), weighted by how often **both teams** played each map in their last 15 maps, divided by overall KPR | Map Picks + per-map Kills/KPR |
+| `map_factor` | The player's KPR on the two maps most likely to be played, divided by their overall KPR. The two maps are the ones **both teams** played most in their last 15 maps (ties go to the first alphabetically). Each map's KPR is all-time, shrunk toward the overall KPR with a 100-round prior | Maps tab's 2 most likely maps + Role tab's Map Stats KPR |
 | `win_prob`, `elo_opp` | Map-level Elo built from every bo3.gg result; win probability for the player's team and opponent strength. A team id seen for the first time (a roster moving org, e.g. LP to BARCA) starts from its players' previous teams' ratings. When a line carries the market's moneyline (from PickFinder, by default whenever its login is set), its win chance replaces the Elo's `win_prob` (see section 4) | Moneyline implied win % |
 | `sched_gap` | Today's opponent Elo minus the mean pre-match Elo of the player's last 20 opponents, so a 20-map average earned against weaker (or stronger) teams than today's is not taken at face value. Unlike `elo_opp` it doesn't drift with Elo inflation | Opponent rank vs recent schedule |
-| `maps_played` | Experience; lets the model distrust thin histories | sample size |
+| `tier` | The event's bo3.gg tier, S, A, B, C or D as 0 to 4 (S is Majors, IEM and BLAST; no D events since mid-2025). Training uses each match's own. `predict` finds the match in bo3.gg's schedule (`data/upcoming.csv`, saved by `history`), else uses the tier of the team's last match | Event tier |
+
+Dropped in December 2026 as too small to matter: `kills_l5`, `adr_l20`, `kast_l20`, `maps_played` and
+`rounds_l20` (still used inside `kpr`).
 
 Why map pool, not actual maps: lines lock before the veto, and bo3.gg has had no veto data since
 mid-September 2026. Using the actual maps in training but not at prediction time would teach the model
-something it can't use live.
+something it can't use live. PickFinder's Maps tab names the two most likely maps from each team's picks and
+bans over 30 days. Using them at prediction time is waiting on that tab's endpoint, which a `discover` run
+will show.
 
 Why our own Elo instead of the sportsbook moneyline: there is no history of pre-match odds (bo3.gg only
 keeps the last, post-result price), so a book price can't be a training feature. Elo is computed the same
@@ -198,7 +202,8 @@ Every scrape is appended to `data/lines_history.csv`.
   on that team (Sleeper's "MaxOff" is bo3.gg's "max"). When the matched player's last team differs
   from the line's, `matched` shows it, e.g. "pr (MOUZ)", because a namesake on another team is the one
   mis-join names alone can't rule out.
-- **Features:** computed as of the line's start time.
+- **Features:** computed as of the line's start time. The event tier comes from bo3.gg's schedule, matched on
+  the two teams' ids, else from the team's last match; `predict` prints how many lines the schedule covered.
 - **Unmatched opponents:** a line whose opponent can't be matched gets NO DATA rather than being
   scored against an average team.
 
@@ -296,7 +301,8 @@ PickFinder's prices for pick'em apps are its per-pick equivalents: -119 for Priz
 Underdog. The backtest uses them as given.
 
 `discover` stays available for when PickFinder changes its site. It records every PickFinder data request
-a player page makes, with responses, while you click around, and saves them to `data/pickfinder_debug/`.
+a player page makes, with responses, while you click around (Prop History, then the Role and Maps tabs), and
+saves them to `data/pickfinder_debug/`.
 
 Scraping many player histories is heavier use than the app's own pages make. The code waits 1 s per
 request, but check PickFinder's terms before running it often.

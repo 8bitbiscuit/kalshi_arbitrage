@@ -10,7 +10,8 @@ pip install -r cs2props/requirements.txt
 
 ## Daily routine, in this order
 
-1. Download new match results from bo3.gg. On a first run you can add a start date such as `2025-01-01`.
+1. Download new match results from bo3.gg, then its schedule of upcoming matches with each one's event tier
+   (a model feature). On a first run you can add a start date such as `2025-01-01`.
 
 ```bash
 python -m cs2props.history
@@ -65,8 +66,9 @@ calibrated against the books on earlier months' lines. It also saves that calibr
 `data/calibration.joblib`, and `predict` uses it from then on. Re-run the backtest after changing the
 model's features, because `predict` ignores a calibration made for a different feature list.
 
-If `history` finds no past lines, record what a player page loads. Open Prop History in the Firefox
-window, wait for its cards, then press Enter in the terminal. The responses go to `data/pickfinder_debug/`.
+If `history` finds no past lines, record what a player page loads. In the Firefox window open Prop History,
+then the Role and Maps tabs, waiting each time until the panel fills. Then press Enter in the terminal. The
+responses go to `data/pickfinder_debug/`.
 
 ```bash
 python -m cs2props.pickfinder discover KaiR0N
@@ -109,6 +111,7 @@ At the top of `cs2props/model.py`:
 | File | Written by | Contents |
 |---|---|---|
 | `maps.csv` | `history` | One row per player per map from bo3.gg |
+| `upcoming.csv` | `history` | bo3.gg's scheduled matches and their event tier, which `predict` looks up |
 | `model_kills.joblib`, `model_headshots.joblib` | `train` | Trained models |
 | `lines.csv` | `lines` | Current lines |
 | `lines_history.csv` | `lines` | Every scrape, kept for backtesting |
