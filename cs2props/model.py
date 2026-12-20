@@ -132,8 +132,10 @@ def features(q, df):
     kpr = f.kpr.to_numpy()[:, None]
     map_kpr = (col("k_") + PRIOR_ROUNDS * kpr) / (col("r_") + PRIOR_ROUNDS)
     top2 = np.argsort(-w, axis=1, kind="stable")[:, :2]
+    likely = np.take_along_axis(w, top2, 1) > 0  # a map neither team has played lately isn't a likely one
     with np.errstate(invalid="ignore", divide="ignore"):
-        f["map_factor"] = np.where(w.sum(1) > 0, np.take_along_axis(map_kpr, top2, 1).mean(1) / kpr[:, 0], 1.0)
+        f["map_factor"] = np.where(likely.any(1), (np.take_along_axis(map_kpr, top2, 1) * likely).sum(1)
+                                   / likely.sum(1) / kpr[:, 0], 1.0)
     f["tier"] = f["tier"].astype(str).str.lower().map(TIERS) if "tier" in f else np.nan
     f["elo_opp"] = f.elo_opp.fillna(1500.0)
     f["win_prob"] = 1 / (1 + 10 ** ((f.elo_opp - f.elo.fillna(1500.0)) / 400))
@@ -312,21 +314,37 @@ def picks(out):
     return out
 
 
-def score(lines, df, bundles, cal=None, tiers=None):
+def event_tier(q, schedule, df):
+    """Each query's event tier: its match in `schedule` (bo3.gg's upcoming matches, saved by history; the two
+    teams' listing nearest the query's start, within a day), else the tier of the team's last match before it.
+    `scheduled` says which came from the schedule."""
+    pair = lambda a, b: np.minimum(a, b).astype("int64") * 10**9 + np.maximum(a, b).astype("int64")  # noqa: E731
+    s = (pd.DataFrame(columns=["start_date", "tier", "team1_id", "team2_id"]) if schedule is None else schedule).dropna()
+    s = s.assign(pair=pair(s.team1_id, s.team2_id),
+                 start_date=pd.to_datetime(s.start_date, utc=True, format="ISO8601").astype(q.start_date.dtype))
+    q = pd.merge_asof(q.assign(pair=pair(q.team_id, q.opp_id)).sort_values("start_date"),
+                      s.sort_values("start_date")[["start_date", "pair", "tier"]], on="start_date", by="pair",
+                      direction="nearest", tolerance=pd.Timedelta(days=1))
+    last = df.drop_duplicates(["match_id", "team_id"])[["start_date", "team_id", "tier"]].rename(columns={"tier": "last"})
+    q = pd.merge_asof(q, last.astype({"start_date": q.start_date.dtype}), on="start_date", by="team_id",
+                      allow_exact_matches=False)
+    return q.assign(scheduled=q.tier.notna(), tier=q.tier.fillna(q["last"]))
+
+
+def score(lines, df, bundles, cal=None, schedule=None):
     """Projection, P(over/under), edge and pick for maps 1-2 kill/headshot lines (start_time = as-of time).
     `cal` (from fit_calibration) maps the model's P(over) onto what happened against real lines. Lines without
-    a `tier` get their match's from `tiers` ({frozenset of the two bo3.gg team ids: tier}), else the tier of
-    the team's last match."""
+    a `tier` (the backtest's carry their series') get one from `schedule` (see event_tier)."""
     lines = lines[lines.stat.isin(STATS) & (lines.maps.astype(str) == "1-2")].reset_index(drop=True)
     lines["start_date"] = pd.to_datetime(lines.start_time, utc=True, format="ISO8601").fillna(pd.Timestamp.now(tz="UTC"))
     lines = resolve(lines, df).reset_index(names="line_idx")
     # Unmatched opponent names get NO DATA rather than being scored as an average team.
     known = lines[lines.player_id.notna() & (lines.opp_id != -1)].astype({"player_id": int, "team_id": int, "opp_id": int})
+    extra = []
     if "tier" not in known:
-        last = df.drop_duplicates("team_id", keep="last").set_index("team_id").tier
-        known["tier"] = [(tiers or {}).get(frozenset(p), last.get(p[0])) for p in zip(known.team_id, known.opp_id)]
-    f = features(known[["line_idx", "player_id", "team_id", "opp_id", "start_date", "tier"]], df)
-    out = lines.drop(columns="tier", errors="ignore").merge(f[["line_idx"] + FEATURES], on="line_idx", how="left")
+        known, extra = event_tier(known, schedule, df), ["scheduled"]
+    f = features(known[["line_idx", "player_id", "team_id", "opp_id", "start_date", "tier"] + extra], df)
+    out = lines.drop(columns="tier", errors="ignore").merge(f[["line_idx"] + extra + FEATURES], on="line_idx", how="left")
     out["elo_win_prob"] = out.win_prob
     if "market_win_prob" in out:  # the market's moneyline (PickFinder, via lines or pickfinder history) replaces our Elo
         out["win_prob"] = pd.to_numeric(out.market_win_prob, errors="coerce").fillna(out.win_prob)
@@ -363,9 +381,8 @@ def predict(lines_csv=LINES_CSV, maps_csv=MAPS_CSV):
     # Only a calibration of these features and this kind of model applies; any other is stale.
     same = (saved.get("features"), saved.get("kind")) == (FEATURES, bundles["kills"]["metrics"]["model"])
     cal = saved.get("cal") if same else None
-    up = pd.read_csv(UPCOMING_CSV) if os.path.exists(UPCOMING_CSV) else None
-    tiers = {} if up is None else {frozenset(p): t for *p, t in zip(up.team1_id, up.team2_id, up.tier)}
-    out = score(pd.read_csv(lines_csv), df, bundles, cal, tiers)
+    schedule = pd.read_csv(UPCOMING_CSV) if os.path.exists(UPCOMING_CSV) else None
+    out = score(pd.read_csv(lines_csv), df, bundles, cal, schedule)
     out["other_books"] = other_books(out)
     # The chance the player's team wins the series, our Elo's and the market's: what PickFinder shows as Implied
     # Win %. The model itself uses the chance to win a map (win_prob), from which a best of 3 is p^2 (3 - 2p).
@@ -385,7 +402,7 @@ def predict(lines_csv=LINES_CSV, maps_csv=MAPS_CSV):
     market = scored & (out.market_win_prob.notna() if "market_win_prob" in out else False)
     print(f"Win chance: the market's moneyline on {market.sum()} of {scored.sum()} scored lines, our Elo on the rest "
           "(elo_win and market_win are chances to win the series, like PickFinder's Implied Win %).")
-    listed = scored & np.array([frozenset(p) in tiers for p in zip(out.team_id, out.opp_id)], bool)
+    listed = scored & out.scheduled.eq(True)
     print(f"Event tier: bo3.gg's schedule ({UPCOMING_CSV}, saved by history) on {listed.sum()} of {scored.sum()} scored "
           "lines, the team's last match on the rest.")
     print(f"P(over/under) calibrated on real past lines ({CAL_JOBLIB}): {describe_calibration(cal)}" if cal else

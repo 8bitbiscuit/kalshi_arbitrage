@@ -67,7 +67,7 @@ The same things PickFinder shows in the screenshots, built so nothing from the p
 | `map_factor` | The player's KPR on the two maps most likely to be played, divided by their overall KPR. The two maps are the ones **both teams** played most in their last 15 maps (ties go to the first alphabetically). Each map's KPR is all-time, shrunk toward the overall KPR with a 100-round prior | Maps tab's 2 most likely maps + Role tab's Map Stats KPR |
 | `win_prob`, `elo_opp` | Map-level Elo built from every bo3.gg result; win probability for the player's team and opponent strength. A team id seen for the first time (a roster moving org, e.g. LP to BARCA) starts from its players' previous teams' ratings. When a line carries the market's moneyline (from PickFinder, by default whenever its login is set), its win chance replaces the Elo's `win_prob` (see section 4) | Moneyline implied win % |
 | `sched_gap` | Today's opponent Elo minus the mean pre-match Elo of the player's last 20 opponents, so a 20-map average earned against weaker (or stronger) teams than today's is not taken at face value. Unlike `elo_opp` it doesn't drift with Elo inflation | Opponent rank vs recent schedule |
-| `tier` | The event's bo3.gg tier, S, A, B, C or D as 0 to 4 (S is Majors, IEM and BLAST; no D events since mid-2025). Training uses each match's own. `predict` finds the match in bo3.gg's schedule (`data/upcoming.csv`, saved by `history`), else uses the tier of the team's last match | Event tier |
+| `tier` | The event's bo3.gg tier, S, A, B, C or D as 0 to 4 (S is Majors, IEM and BLAST; no D events since mid-2025). Training uses each match's own. `predict` finds the match in bo3.gg's schedule (`data/upcoming.csv`, saved by `history`): the two teams' listing nearest the line's start, within a day. Otherwise it uses the tier of the team's last match before the line | Event tier |
 
 Dropped in December 2026 as too small to matter: `kills_l5`, `adr_l20`, `kast_l20`, `maps_played` and
 `rounds_l20` (still used inside `kpr`).
@@ -176,7 +176,7 @@ Same test window, production code:
 
 Tried and dropped (no gain on both the May-August and the August-November windows): ratings from round
 scores, team or player based, with per-map strength; expected closeness and blowout features; long-run
-form (100-map KPR, kill share, team round share); tier; a win-chance gap; fitting the stat as a ratio to the
+form (100-map KPR, kill share, team round share); tier (a feature again since December, see below); a win-chance gap; fitting the stat as a ratio to the
 player's own average (it fixes top-decile headshots, +0.34 to +0.18, but shifts the bias to the bottom decile).
 
 ## 4. Current lines
@@ -202,8 +202,9 @@ Every scrape is appended to `data/lines_history.csv`.
   on that team (Sleeper's "MaxOff" is bo3.gg's "max"). When the matched player's last team differs
   from the line's, `matched` shows it, e.g. "pr (MOUZ)", because a namesake on another team is the one
   mis-join names alone can't rule out.
-- **Features:** computed as of the line's start time. The event tier comes from bo3.gg's schedule, matched on
-  the two teams' ids, else from the team's last match; `predict` prints how many lines the schedule covered.
+- **Features:** computed as of the line's start time. The event tier comes from bo3.gg's schedule (the two
+  teams' listing nearest the line's start, within a day), else from the team's last match before the line;
+  `predict` prints how many lines the schedule covered (`scheduled` in picks.csv).
 - **Unmatched opponents:** a line whose opponent can't be matched gets NO DATA rather than being
   scored against an average team.
 

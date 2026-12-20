@@ -22,7 +22,7 @@ def fake_maps(n_matches=400, seed=0, hours=1):
                     pid = t * 5 + k
                     kills = int(rng.poisson(20 if pid == 0 else 15))
                     rows.append(dict(match_id=m, start_date=pd.Timestamp("2025-01-01", tz="UTC") + pd.Timedelta(hours=m * hours),
-                                     tier="b", bo_type=3, game_id=game, map_number=num, map_name=mp, rounds=22,
+                                     tier="sabc"[m % 4], bo_type=3, game_id=game, map_number=num, map_name=mp, rounds=22,
                                      team_id=t, team_name=TEAMS[t], opp_id=o, player_id=pid,
                                      nickname="max" if pid == 0 else f"p{pid}", win=int(won), kills=kills,
                                      deaths=15, headshots=kills // 2, assists=4, adr=80.0, kast=70))
@@ -34,6 +34,7 @@ def test_features_never_see_the_match_being_predicted():
     a = model.features(model.series(df), df)
     df.loc[df.match_id == 59, ["kills", "headshots"]] += 100
     df.loc[df.match_id == 59, "win"] = 1 - df.win  # results move Elo, which sched_gap uses
+    df.loc[df.match_id == 59, "map_name"] = "de_vertigo"  # the veto isn't known before the match either
     b = model.features(model.series(df), df)
     cols = ["match_id", "player_id"] + model.FEATURES
     pd.testing.assert_frame_equal(a[a.match_id == 59][cols], b[b.match_id == 59][cols])
@@ -75,8 +76,18 @@ def test_map_factor_takes_the_two_likeliest_maps():
     good = ((df.player_id == 0) & (df.map_name == "de_nuke")) | ((df.player_id == 1) & (df.map_number == 3))
     df.loc[good, "kills"] *= 2  # max is twice as good on Nuke, p1 on the maps that only come up third
     s = model.features(model.series(df), df).query("match_id > 100")
-    assert s[s.player_id == 0].map_factor.mean() > 1.05 and s[s.player_id == 1].map_factor.mean() < 0.9
-    assert set(s.tier) == {model.TIERS["b"]}
+    # ~1.15 and ~0.8 against their overall KPR (raw KPR on the two maps would be ~1.35 for max)
+    assert 1.05 < s[s.player_id == 0].map_factor.mean() < 1.25 and s[s.player_id == 1].map_factor.mean() < 0.9
+    assert (s.tier == s.match_id.map(lambda m: model.TIERS["sabc"[m % 4]])).all()  # each match's own
+
+
+def test_event_tier_without_a_schedule_takes_the_last_match_before_the_line():
+    df = fake_maps(60)
+    alpha = df[df.team_id == 0].drop_duplicates("match_id")
+    q = pd.DataFrame(dict(line_idx=[0], player_id=0, team_id=0, opp_id=3, start_date=df.start_date[df.match_id == 30].iloc[:1]))
+    before = alpha[alpha.start_date < q.start_date.iloc[0]].tier.iloc[-1]
+    got = model.event_tier(q, None, df)
+    assert before != alpha.tier.iloc[-1] and got.tier.tolist() == [before] and not got.scheduled.any()
 
 
 def test_train_then_predict(tmp_path, monkeypatch):
@@ -87,9 +98,12 @@ def test_train_then_predict(tmp_path, monkeypatch):
     model.compare()  # both model kinds still fit on the same split
     model.train()
     when = "2026-01-01T00:00:00Z"
-    schedule = dict(results=[dict(start_date=when, tier="s", team1_id=3, team2_id=0),  # Delta vs Alpha
-                             dict(start_date=when, tier="a", team1_id=1, team2_id=None)],  # opponent not decided
-                    total=dict(count=2))
+    schedule = dict(results=[dict(start_date="2026-01-01T02:00:00Z", tier="s", team1_id=3, team2_id=0),  # this match
+                             dict(start_date=when, tier=None, team1_id=2, team2_id=3),  # Charlie vs Delta, no tier
+                             dict(start_date=when, tier="a", team1_id=1, team2_id=None),  # opponent not decided
+                             dict(start_date="2025-12-31T04:00:00Z", tier="c", team1_id=0, team2_id=3),  # day before
+                             dict(start_date="2026-01-06T00:00:00Z", tier="d", team1_id=2, team2_id=3)],  # next week
+                    total=dict(count=5))
     monkeypatch.setattr(history, "get", lambda **params: schedule)
     history.save_upcoming()
     pd.DataFrame([  # the book calls player 'max' "MaxOff" and the team "Team Alpha Esports"
@@ -118,8 +132,12 @@ def test_train_then_predict(tmp_path, monkeypatch):
     assert picks.loc[("maxoff", "headshots"), "pick"] == "UNDER"    # ~20 expected vs 25.5
     assert picks.loc[("nobody", "kills"), "pick"] == "NO DATA"
     assert picks.loc[("p1", "kills"), "matched"] == "p1 (Alpha Gaming)"
-    assert picks.loc[("MaxOff", "kills"), "tier"] == model.TIERS["s"]  # from bo3.gg's schedule
-    assert picks.loc[("p1", "kills"), "tier"] == model.TIERS["b"]      # unlisted: Charlie's last match
+    assert picks.loc[("MaxOff", "kills"), "tier"] == model.TIERS["s"]  # the schedule's listing nearest the line
+    assert picks.loc[("MaxOff", "kills"), "scheduled"] and not picks.loc[("p1", "kills"), "scheduled"]
+    # Charlie vs Delta is listed without a tier, and its tier-d listing is a later match, too far from this line:
+    # the tier of Charlie's last match it is.
+    charlie = fake_maps(400).query("team_id == 2").tier.iloc[-1]
+    assert charlie != "d" and picks.loc[("p1", "kills"), "tier"] == model.TIERS[charlie]
     assert ("p7", "kills") not in picks.index                        # maps 1-3 is not modelled
     one = pd.DataFrame(dict(player_id=0.0, opp_id=3, stat="kills", maps="1-2", book=["prizepicks", "sleeper"],
                             line=[30.5, 31.0]))  # a slate of a single prop
@@ -152,6 +170,8 @@ def test_backtest_on_past_lines(tmp_path, monkeypatch, capsys):
     assert "Line shopping (untimed lines)" in out and "disagree by 1.0 on average" in out
     assert "By likely blowout" in out and "favorite OVER" in out and "underdog UNDER" in out  # Alpha wins 85% of maps
     pd.testing.assert_series_equal(early.proj, bt.proj)  # listing the match late must not leak its result
+    own = s.drop_duplicates("match_id").set_index("start_date").tier.map(model.TIERS)
+    assert (bt.tier.to_numpy() == pd.to_datetime(bt.match_start, utc=True).map(own).to_numpy()).all()  # its own series'
     assert len(bt) >= 0.95 * len(late)  # a few series fail load()'s sanity checks and are not graded
     assert (bt[bt.player == "max"].pick == "OVER").mean() > 0.9
     assert (bt[bt.player == "p7"].pick == "UNDER").mean() > 0.9
