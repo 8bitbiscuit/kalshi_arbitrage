@@ -248,6 +248,15 @@ def resolve(lines, df):
     players = players.assign(nick=players.nickname.map(key))
     teams = recent.drop_duplicates("team_id", keep="last")
     team_ids = dict(zip(teams.team_name.map(team_key), teams.team_id))  # exact only: fuzzy team names mis-join
+    # A name bo3.gg doesn't use (Underdog's "Natus Vincere Junior" is bo3.gg's "NAVI Junior") is the team most of
+    # the players listed under it play for, if 2+ of them do: one alone could be a namesake.
+    named = lines.dropna(subset=["team"])
+    named = pd.DataFrame(dict(k=named.team.map(team_key), nick=named.player.map(key))).drop_duplicates()
+    named = named[~named.k.isin(team_ids)].merge(players[["nick", "team_id"]], on="nick")
+    for k, votes in named.groupby("k").team_id:
+        top = votes.value_counts()
+        if top.iloc[0] >= 2 and top.iloc[0] > len(votes) / 2:
+            team_ids[k] = top.index[0]
 
     out = lines.assign(player_id=np.nan, team_id=-1, opp_id=-1, matched="")
     for i, ln in lines.iterrows():
@@ -334,10 +343,11 @@ def event_tier(q, schedule, df):
 def score(lines, df, bundles, cal=None, schedule=None):
     """Projection, P(over/under), edge and pick for maps 1-2 kill/headshot lines (start_time = as-of time).
     `cal` (from fit_calibration) maps the model's P(over) onto what happened against real lines. Lines without
-    a `tier` (the backtest's carry their series') get one from `schedule` (see event_tier)."""
+    a `tier` (the backtest's carry their series') get one from `schedule` (see event_tier). Lines that already
+    carry resolve's ids (the backtest's) keep them."""
     lines = lines[lines.stat.isin(STATS) & (lines.maps.astype(str) == "1-2")].reset_index(drop=True)
     lines["start_date"] = pd.to_datetime(lines.start_time, utc=True, format="ISO8601").fillna(pd.Timestamp.now(tz="UTC"))
-    lines = resolve(lines, df).reset_index(names="line_idx")
+    lines = (lines if "player_id" in lines else resolve(lines, df)).reset_index(names="line_idx")
     # Unmatched opponent names get NO DATA rather than being scored as an average team.
     known = lines[lines.player_id.notna() & (lines.opp_id != -1)].astype({"player_id": int, "team_id": int, "opp_id": int})
     extra = []
@@ -509,7 +519,8 @@ def backtest(props_csv=PROPS_CSV, kind=MODEL, maps_csv=MAPS_CSV):
     for month, chunk in props.groupby("month"):
         bundles = fit_models(feats[feats.start_date < known(month)], kind, verbose=False, params=params)
         params = {stat: b["params"] for stat, b in bundles.items()}
-        lines = chunk.drop(columns=["start_date", "player_id", "team_id", "opp_id", "matched"])
+        # The ids that found each line's series: a month alone can lack the players that identify a team's name.
+        lines = chunk.drop(columns="start_date")
         part = score(lines, df, bundles)
         if "market_win_prob" in lines and lines.market_win_prob.notna().any():  # the same lines on our Elo alone
             part["proj_elo"] = score(lines.drop(columns="market_win_prob"), df, bundles).proj.to_numpy()

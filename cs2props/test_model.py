@@ -90,6 +90,19 @@ def test_event_tier_without_a_schedule_takes_the_last_match_before_the_line():
     assert before != alpha.tier.iloc[-1] and got.tier.tolist() == [before] and not got.scheduled.any()
 
 
+def test_a_team_name_bo3gg_does_not_use_is_the_team_its_players_play_for():
+    df = fake_maps(60)  # Bravo is team 1 (p5-p9), Charlie 2 (p10-p14), Delta 3 (p15-p19)
+    slate = pd.DataFrame([dict(player=p, team=t, opponent=o) for p, t, o in [
+        ("p15", "Delta Junior", "Bravo"), ("p16", "Delta Junior", "Bravo"), ("p5", "Bravo", "Delta Junior"),
+        ("p10", "Charlie Kids", "Bravo"), ("p6", "Bravo", "Charlie Kids"),  # one player alone could be a namesake
+        ("p11", "Mix", "Bravo"), ("p12", "Mix", "Bravo"), ("p17", "Mix", "Bravo"), ("p18", "Mix", "Bravo"),
+        ("p7", "Bravo", "Mix"),  # two of Charlie's and two of Delta's: no majority
+        ("p13", None, "Bravo"), ("p14", None, "Bravo"), ("p8", "Bravo", None)]])  # a missing name is no team
+    got = model.resolve(slate, df)
+    assert got.team_id[:3].tolist() == [3, 3, 1] and got.opp_id[:3].tolist() == [1, 1, 3]
+    assert got.opp_id[[4, 9, 12]].tolist() == [-1, -1, -1] and got.team_id[3] == 2  # p10's own team, from his name
+
+
 def test_train_then_predict(tmp_path, monkeypatch):
     from cs2props import history
     monkeypatch.chdir(tmp_path)
@@ -164,7 +177,10 @@ def test_backtest_on_past_lines(tmp_path, monkeypatch, capsys):
         model.backtest()
         return pd.read_csv("data/backtest.csv").sort_values(["player", "match_start"]).reset_index(drop=True)
 
+    calls, resolve = [], model.resolve
+    monkeypatch.setattr(model, "resolve", lambda *a: calls.append(1) or resolve(*a))
     early, bt = run(pd.Timedelta(minutes=-5)), run(pd.Timedelta(minutes=5))
+    assert len(calls) == 2  # once per backtest: the months are scored with the ids that found their series
     out = capsys.readouterr().out
     assert "agrees with bo3.gg on 100.0%" in out and "Calibrated on earlier months' lines" in out
     assert "Line shopping (untimed lines)" in out and "disagree by 1.0 on average" in out

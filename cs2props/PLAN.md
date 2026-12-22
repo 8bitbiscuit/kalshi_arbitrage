@@ -226,7 +226,7 @@ Every scrape is appended to `data/lines_history.csv`.
 
 `predict` keeps the maps 1-2 kills/headshots lines, then matches each to bo3.gg:
 
-- **Teams:** exact match after dropping words like Team, Esports, Gaming and CS ("Team Vitality" → "vitality"). Fuzzy team matching was wrong every time it fired in a two-month replay ("PRIVATE" → "Privateer"), so an unknown team stays unknown.
+- **Teams:** exact match after dropping words like Team, Esports, Gaming and CS ("Team Vitality" → "vitality"). Fuzzy team matching was wrong every time it fired in a two-month replay ("PRIVATE" → "Privateer"), so it isn't used. A name bo3.gg doesn't use is the team that most of the players listed under it play for, when 2 or more do: Underdog lists NAVI Junior's players under "Natus Vincere Junior", which then matches QUAZAR's lines against that name too. A name with only one such player stays unknown, as that player could be a namesake. The backtest matches its whole file at once, so a name is learned from every month.
 - **Players:** exact name on that team first, then exact name anywhere (transfers), then a close name
   on that team (Sleeper's "MaxOff" is bo3.gg's "max"). When the matched player's last team differs
   from the line's, `matched` shows it, e.g. "pr (MOUZ)", because a namesake on another team is the one
