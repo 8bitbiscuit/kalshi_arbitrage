@@ -92,15 +92,20 @@ def test_event_tier_without_a_schedule_takes_the_last_match_before_the_line():
 
 def test_a_team_name_bo3gg_does_not_use_is_the_team_its_players_play_for():
     df = fake_maps(60)  # Bravo is team 1 (p5-p9), Charlie 2 (p10-p14), Delta 3 (p15-p19)
+    df = pd.concat([df, df[df.player_id == 10].tail(1).assign(player_id=99)])  # a second bo3.gg profile named p10
     slate = pd.DataFrame([dict(player=p, team=t, opponent=o) for p, t, o in [
         ("p15", "Delta Junior", "Bravo"), ("p16", "Delta Junior", "Bravo"), ("p5", "Bravo", "Delta Junior"),
-        ("p10", "Charlie Kids", "Bravo"), ("p6", "Bravo", "Charlie Kids"),  # one player alone could be a namesake
+        ("p10", "Charlie Kids", "Bravo"), ("p6", "Bravo", "Charlie Kids"),  # one player alone could be a namesake,
         ("p11", "Mix", "Bravo"), ("p12", "Mix", "Bravo"), ("p17", "Mix", "Bravo"), ("p18", "Mix", "Bravo"),
         ("p7", "Bravo", "Mix"),  # two of Charlie's and two of Delta's: no majority
-        ("p13", None, "Bravo"), ("p14", None, "Bravo"), ("p8", "Bravo", None)]])  # a missing name is no team
+        ("p13", None, "Bravo"), ("p14", None, "Bravo"), ("p8", "Bravo", None),  # a missing name is no team,
+        ("p10", "Charlie Kids", "Bravo"),  # however many lines (kills and headshots) or profiles the player has
+        ("p13", " ", "Bravo"), ("p14", "", "Bravo"), ("p9", "Bravo", ""),  # nor is a blank one
+        ("rookie", "Delta Junior", "Bravo")]])  # bo3.gg doesn't know him, but his teams are named
     got = model.resolve(slate, df)
     assert got.team_id[:3].tolist() == [3, 3, 1] and got.opp_id[:3].tolist() == [1, 1, 3]
-    assert got.opp_id[[4, 9, 12]].tolist() == [-1, -1, -1] and got.team_id[3] == 2  # p10's own team, from his name
+    assert got.opp_id[[4, 9, 12, 16]].tolist() == [-1] * 4 and got.team_id[3] == 2  # p10's own team, from his name
+    assert np.isnan(got.player_id[17]) and (got.team_id[17], got.opp_id[17]) == (3, 1)
 
 
 def test_train_then_predict(tmp_path, monkeypatch):
@@ -168,7 +173,8 @@ def test_backtest_on_past_lines(tmp_path, monkeypatch, capsys):
     names = dict(enumerate(TEAMS))
 
     def run(shift):  # the book lists the match `shift` away from bo3.gg's start time
-        pf = pd.DataFrame(dict(book="pf", player=late.player_id.map({0: "max", 7: "p7"}), team=late.team_id.map(names),
+        # p7's book still lists him under Delta, a team he never played for: his team is his series'
+        pf = pd.DataFrame(dict(book="pf", player=late.player_id.map({0: "max", 7: "p7"}), team=late.player_id.map({0: "Alpha", 7: "Delta"}),
                                opponent=late.opp_id.map(names), stat="kills", maps="1-2",
                                line=late.player_id.map({0: 30.5, 7: 36.5}), over_odds=-115, under_odds=-115,
                                start_time=(late.start_date + shift).dt.strftime("%Y-%m-%dT%H:%M:%SZ"), actual=late.kills_m12))
@@ -189,6 +195,7 @@ def test_backtest_on_past_lines(tmp_path, monkeypatch, capsys):
     own = s.drop_duplicates("match_id").set_index("start_date").tier.map(model.TIERS)
     assert (bt.tier.to_numpy() == pd.to_datetime(bt.match_start, utc=True).map(own).to_numpy()).all()  # its own series'
     assert len(bt) >= 0.95 * len(late)  # a few series fail load()'s sanity checks and are not graded
+    assert (bt.team_id == bt.player.map({"max": 0, "p7": 1})).all()
     assert (bt[bt.player == "max"].pick == "OVER").mean() > 0.9
     assert (bt[bt.player == "p7"].pick == "UNDER").mean() > 0.9
     assert bt.units.sum() > 0
@@ -312,8 +319,11 @@ def test_lines_market_and_history(tmp_path, monkeypatch):
     monkeypatch.setattr(lines, "sleeper", lambda: [dict(book="sleeper", player="p7", team="Bravo", opponent="Alpha",
                                                         **{**row, "start_time": None})])  # no start time listed
     market = [dict(player="max", team="Team Alpha", opponent="Bravo", start_time="2026-11-03T02:10:00Z", win=0.45),
-              dict(player="p5", team="Bravo", opponent="Team Alpha", start_time="2026-11-05T01:55:00Z", win=0.3),
-              dict(player="max", team="Alpha", opponent="Phantoms", start_time=row["start_time"], win=0.9)]  # unknown
+              # The rematch is priced by one listing (PickFinder's fallback reads one player's props): a player
+              # bo3.gg doesn't know, under the name only Underdog's players identify.
+              dict(player="newguy", team="Bravo Five", opponent="Team Alpha", start_time="2026-11-05T01:55:00Z", win=0.3),
+              dict(player="max", team="Alpha", opponent="Phantoms", start_time=row["start_time"], win=0.9),  # unknown
+              dict(player="max", team="Alpha", opponent="Bravo", start_time=None, win=0.99)]  # can't be placed
     monkeypatch.setattr(lines, "pickfinder", lambda: lines.MARKET.extend(market) or [])
     monkeypatch.setattr(lines.sys, "argv", ["lines"])
     monkeypatch.setenv("PICKFINDER_EMAIL", "me@example.com")  # a login set: PickFinder runs by default
@@ -326,3 +336,9 @@ def test_lines_market_and_history(tmp_path, monkeypatch):
     got = pd.read_csv(lines.LINES_CSV)
     assert got.market_win_prob.round(2).fillna(-1).tolist() == [0.45, 0.7, -1, -1, 0.55, 0.55, -1]
     assert lines.market_lookup(got, "data/none.csv").isna().all()  # no bo3.gg data, no match: our Elo it is
+    lines.MARKET.clear()
+    assert lines.market_lookup(got).isna().all()  # no PickFinder: our Elo too
+    with open("data/maps.csv", "a") as f:  # a history run killed mid-row: the moneyline fails, the scrape is kept
+        f.write("59,2025-01-0")
+    lines.main()
+    assert pd.read_csv(lines.LINES_CSV).market_win_prob.isna().all() and len(pd.read_csv(lines.HISTORY_CSV)) == 15

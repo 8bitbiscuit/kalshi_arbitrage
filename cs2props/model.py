@@ -249,16 +249,20 @@ def resolve(lines, df):
     teams = recent.drop_duplicates("team_id", keep="last")
     team_ids = dict(zip(teams.team_name.map(team_key), teams.team_id))  # exact only: fuzzy team names mis-join
     # A name bo3.gg doesn't use (Underdog's "Natus Vincere Junior" is bo3.gg's "NAVI Junior") is the team most of
-    # the players listed under it play for, if 2+ of them do: one alone could be a namesake.
+    # the players listed under it play for, if 2+ of them do: one alone could be a namesake. A player votes once,
+    # however many lines or bo3.gg profiles he has; a blank name is no team.
     named = lines.dropna(subset=["team"])
     named = pd.DataFrame(dict(k=named.team.map(team_key), nick=named.player.map(key))).drop_duplicates()
-    named = named[~named.k.isin(team_ids)].merge(players[["nick", "team_id"]], on="nick")
+    named = named[(named.k != "") & ~named.k.isin(team_ids)].merge(
+        players[["nick", "team_id"]].drop_duplicates(), on="nick")
     for k, votes in named.groupby("k").team_id:
         top = votes.value_counts()
         if top.iloc[0] >= 2 and top.iloc[0] > len(votes) / 2:
             team_ids[k] = top.index[0]
 
-    out = lines.assign(player_id=np.nan, team_id=-1, opp_id=-1, matched="")
+    # Teams by name even for a player bo3.gg doesn't know (a debut, a stand-in): the market's moneyline joins on them.
+    ids = lambda names: names.map(team_key).map(team_ids).fillna(-1).astype(int)  # noqa: E731
+    out = lines.assign(player_id=np.nan, team_id=ids(lines.team), opp_id=ids(lines.opponent), matched="")
     for i, ln in lines.iterrows():
         nick, tid = key(ln.player), team_ids.get(team_key(ln.team), -1)
         on_team = players[players.team_id == tid]
@@ -272,8 +276,7 @@ def resolve(lines, df):
             p = p.iloc[-1]
             # Show the bo3 team when it differs, so a namesake on another team is easy to spot.
             shown = p.nickname if p.team_id == tid else f"{p.nickname} ({p.team_name})"
-            out.loc[i, ["player_id", "team_id", "opp_id", "matched"]] = [
-                p.player_id, tid if tid != -1 else p.team_id, team_ids.get(team_key(ln.opponent), -1), shown]
+            out.loc[i, ["player_id", "team_id", "matched"]] = [p.player_id, tid if tid != -1 else p.team_id, shown]
     return out
 
 
@@ -491,8 +494,10 @@ def backtest(props_csv=PROPS_CSV, kind=MODEL, maps_csv=MAPS_CSV):
     props = pd.read_csv(props_csv)
     props = props[props.stat.isin(STATS) & (props.maps.astype(str) == "1-2")].reset_index(drop=True)
     props["start_date"] = pd.to_datetime(props.start_time, utc=True, format="ISO8601")
-    props = resolve(props.dropna(subset=["start_date"]).reset_index(drop=True), df)
-    res = series(df)[["player_id", "opp_id", "start_date", "tier", "kills_m12", "headshots_m12"]]
+    # The player's team is the one he played for in the series that settles the line, not the one his book's team
+    # name points to now (a roster that has since moved on).
+    props = resolve(props.dropna(subset=["start_date"]).reset_index(drop=True), df).drop(columns="team_id")
+    res = series(df)[["player_id", "team_id", "opp_id", "start_date", "tier", "kills_m12", "headshots_m12"]]
     res = res.rename(columns={"start_date": "match_start"}).astype({"player_id": float, "opp_id": int})
     props = pd.merge_asof(props.sort_values("start_date"), res.sort_values("match_start"), left_on="start_date",
                           right_on="match_start", by=["player_id", "opp_id"], direction="nearest",
@@ -519,7 +524,8 @@ def backtest(props_csv=PROPS_CSV, kind=MODEL, maps_csv=MAPS_CSV):
     for month, chunk in props.groupby("month"):
         bundles = fit_models(feats[feats.start_date < known(month)], kind, verbose=False, params=params)
         params = {stat: b["params"] for stat, b in bundles.items()}
-        # The ids that found each line's series: a month alone can lack the players that identify a team's name.
+        # The ids that found each line's series (resolved over the whole file: a month alone can lack the players
+        # that identify a team's name).
         lines = chunk.drop(columns="start_date")
         part = score(lines, df, bundles)
         if "market_win_prob" in lines and lines.market_win_prob.notna().any():  # the same lines on our Elo alone

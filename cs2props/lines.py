@@ -149,7 +149,11 @@ def main():
         rows += got
     df = pd.DataFrame(rows, columns=COLS)
     df["start_time"] = pd.to_datetime(df.start_time, utc=True, format="ISO8601")
-    df["market_win_prob"] = market_lookup(df)
+    try:
+        df["market_win_prob"] = market_lookup(df)
+    except Exception as e:  # the moneyline must not lose the scrape (a maps.csv cut short by a killed history run)
+        print(f"market moneyline: FAILED {e!r}", file=sys.stderr)
+        df["market_win_prob"] = np.nan
     print(f"market moneyline for {df.market_win_prob.notna().sum()} of {len(df)} lines (predict uses our Elo for "
           f"the rest{'' if os.path.exists(MAPS_CSV) else '; matching it needs ' + MAPS_CSV + ', so run history first'})"
           if use_pf else "no market moneyline: set PICKFINDER_EMAIL and PICKFINDER_PASSWORD, or predict uses our "
@@ -166,19 +170,22 @@ def main():
 
 def market_lookup(df, maps_csv=MAPS_CSV):
     """The market's per-map win chance for each line's team, from MARKET: PickFinder's listing of the same two bo3.gg
-    teams nearest the line's start, within a day; the opponent's lines get 1 - it. Both sides' teams are matched as
-    model.resolve matches a line's, so a book needn't name a team as PickFinder does ("Natus Vincere Junior" /
-    "NAVI Junior"). NaN without bo3.gg's data in `maps_csv`."""
+    teams nearest the line's start, within a day; the opponent's lines get 1 - it. Listings and lines are matched to
+    bo3.gg in one model.resolve, so a book needn't name a team as PickFinder does ("Natus Vincere Junior" /
+    "NAVI Junior"): the players either lists under a name say who it is. A listing whose player bo3.gg doesn't know
+    still counts by its team names. NaN without bo3.gg's data in `maps_csv`."""
     if not MARKET or not os.path.exists(maps_csv):
         return pd.Series(np.nan, index=df.index)
-    bo3 = load(maps_csv)
-    m = resolve(pd.DataFrame(MARKET).drop_duplicates(), bo3).query("team_id != -1 and opp_id != -1")
+    market = pd.DataFrame(MARKET).drop_duplicates()
+    market["start_time"] = pd.to_datetime(market.start_time, utc=True, format="ISO8601")
+    both = resolve(pd.concat([df.assign(row=np.arange(len(df))), market], ignore_index=True), load(maps_csv))
+    both = both.dropna(subset=["start_time"])  # a line or listing without a start can't be placed
+    q = both[both.row.notna()]
+    m = both[both.row.isna() & (both.team_id != -1) & (both.opp_id != -1)]
     m = pd.concat([m, m.assign(team_id=m.opp_id, opp_id=m.team_id, win=1 - m.win)])  # the opponent's side too
-    q = resolve(df, bo3).assign(row=np.arange(len(df))).dropna(subset=["start_time"])
-    m = m.assign(start_time=pd.to_datetime(m.start_time, utc=True, format="ISO8601").astype(q.start_time.dtype))
-    got = pd.merge_asof(q.sort_values("start_time"), m.dropna(subset=["start_time"]).sort_values("start_time")[
-        ["start_time", "team_id", "opp_id", "win"]], on="start_time", by=["team_id", "opp_id"], direction="nearest",
-        tolerance=pd.Timedelta(days=1))
+    got = pd.merge_asof(q[["row", "start_time", "team_id", "opp_id"]].sort_values("start_time"),
+                        m[["start_time", "team_id", "opp_id", "win"]].sort_values("start_time"), on="start_time",
+                        by=["team_id", "opp_id"], direction="nearest", tolerance=pd.Timedelta(days=1))
     return pd.Series(got.set_index("row").win.reindex(np.arange(len(df))).to_numpy(), index=df.index)
 
 
