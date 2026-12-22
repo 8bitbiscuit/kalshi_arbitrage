@@ -13,15 +13,17 @@ import re
 import sys
 import time
 
+import numpy as np
 import pandas as pd
 import requests
 
-from cs2props.model import team_key
+from cs2props.model import MAPS_CSV, load, resolve
 
 LINES_CSV, HISTORY_CSV = "data/lines.csv", "data/lines_history.csv"
 COLS = ["book", "player", "team", "opponent", "stat", "maps", "line", "over_odds", "under_odds", "start_time",
         "market_win_prob"]
-MARKET = {}  # "team|opponent" (model.team_key) -> the market's per-map win chance, filled by pickfinder()
+MARKET = []  # PickFinder's props that carry the moneyline: player, team, opponent, start_time and the team's per-map
+#              win chance `win`, filled by pickfinder()
 http = requests.Session()
 http.headers.update({"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
                                    "Chrome/130.0 Safari/537.36", "Accept": "application/json",
@@ -119,8 +121,9 @@ def pickfinder():
         for it in items + extra:
             win = map_win_prob(series_win_prob(it))  # Thunderpick's moneyline, vig removed, per map
             if pd.notna(win):
-                team, opp = (team_key((it.get(k) or {}).get("name")) for k in ("team", "opponent"))
-                MARKET[f"{team}|{opp}"] = win
+                MARKET.append(dict(player=it.get("player_name"), team=(it.get("team") or {}).get("name"),
+                                   opponent=(it.get("opponent") or {}).get("name"), start_time=it.get("start_date"),
+                                   win=win))
         for it in items:
             for book, app in (it.get("apps") or {}).items():
                 prices = main_prices(app)  # skips goblin/demon/boosted and one-sided lines
@@ -146,10 +149,11 @@ def main():
         rows += got
     df = pd.DataFrame(rows, columns=COLS)
     df["start_time"] = pd.to_datetime(df.start_time, utc=True, format="ISO8601")
-    df["market_win_prob"] = market_lookup(df.team, df.opponent)
+    df["market_win_prob"] = market_lookup(df)
     print(f"market moneyline for {df.market_win_prob.notna().sum()} of {len(df)} lines (predict uses our Elo for "
-          "the rest)" if use_pf else "no market moneyline: set PICKFINDER_EMAIL and PICKFINDER_PASSWORD, or predict "
-          "uses our Elo win chance")
+          f"the rest{'' if os.path.exists(MAPS_CSV) else '; matching it needs ' + MAPS_CSV + ', so run history first'})"
+          if use_pf else "no market moneyline: set PICKFINDER_EMAIL and PICKFINDER_PASSWORD, or predict uses our "
+          "Elo win chance")
     os.makedirs("data", exist_ok=True)
     df.to_csv(LINES_CSV, index=False)
     hist = df.assign(scraped_at=pd.Timestamp.now(tz="UTC"))
@@ -160,13 +164,22 @@ def main():
     print(f"wrote {len(df)} lines to {LINES_CSV}")
 
 
-def market_lookup(team, opponent):
-    """The market's per-map win chance for each line's team, from MARKET: every book's line of a matchup gets it,
-    and the opponent's lines get 1 - it."""
-    known = dict(MARKET)
-    for k, p in MARKET.items():
-        known.setdefault("|".join(k.split("|")[::-1]), 1 - p)
-    return (team.map(team_key) + "|" + opponent.map(team_key)).map(known)
+def market_lookup(df, maps_csv=MAPS_CSV):
+    """The market's per-map win chance for each line's team, from MARKET: PickFinder's listing of the same two bo3.gg
+    teams nearest the line's start, within a day; the opponent's lines get 1 - it. Both sides' teams are matched as
+    model.resolve matches a line's, so a book needn't name a team as PickFinder does ("Natus Vincere Junior" /
+    "NAVI Junior"). NaN without bo3.gg's data in `maps_csv`."""
+    if not MARKET or not os.path.exists(maps_csv):
+        return pd.Series(np.nan, index=df.index)
+    bo3 = load(maps_csv)
+    m = resolve(pd.DataFrame(MARKET).drop_duplicates(), bo3).query("team_id != -1 and opp_id != -1")
+    m = pd.concat([m, m.assign(team_id=m.opp_id, opp_id=m.team_id, win=1 - m.win)])  # the opponent's side too
+    q = resolve(df, bo3).assign(row=np.arange(len(df))).dropna(subset=["start_time"])
+    m = m.assign(start_time=pd.to_datetime(m.start_time, utc=True, format="ISO8601").astype(q.start_time.dtype))
+    got = pd.merge_asof(q.sort_values("start_time"), m.dropna(subset=["start_time"]).sort_values("start_time")[
+        ["start_time", "team_id", "opp_id", "win"]], on="start_time", by=["team_id", "opp_id"], direction="nearest",
+        tolerance=pd.Timedelta(days=1))
+    return pd.Series(got.set_index("row").win.reindex(np.arange(len(df))).to_numpy(), index=df.index)
 
 
 if __name__ == "__main__":

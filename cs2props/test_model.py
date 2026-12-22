@@ -286,7 +286,8 @@ def test_pickfinder_lines_pull_the_moneyline(monkeypatch):
         lines.MARKET.clear()
         monkeypatch.setattr(pickfinder, "session", lambda: session(priced))
         rows = list(lines.pickfinder())
-        assert [r["book"] for r in rows] == ["dabble"] and abs(lines.MARKET["betboom|furia"] - 0.4249) < 1e-3
+        assert [r["book"] for r in rows] == ["dabble"] and len(lines.MARKET) == 1
+        assert lines.MARKET[0]["team"] == "BetBoom Team" and abs(lines.MARKET[0]["win"] - 0.4249) < 1e-3
         assert calls == [("/props", 1)] + ([] if priced else [("/players/bn3mlvy0cst11z3/props", None)])
 
 
@@ -297,18 +298,31 @@ def test_lines_market_and_history(tmp_path, monkeypatch):
     pd.DataFrame([dict(book="sleeper", player="old", team="X", opponent="Y", stat="kills", maps="1-2", line=20.5,
                        over_odds=-110, under_odds=-110, start_time="2026-10-01T10:00:00Z",
                        scraped_at="2026-10-01T09:00:00Z")]).to_csv(lines.HISTORY_CSV, index=False)
+    fake_maps(60).to_csv("data/maps.csv", index=False)  # bo3.gg: Alpha Gaming (max, p1-p4), Bravo (p5-p9), ...
     row = dict(stat="kills", maps="1-2", line=30.5, start_time="2026-11-03T02:00:00Z")
-    monkeypatch.setattr(lines, "prizepicks", lambda: [dict(book="prizepicks", player="huNter-", team="G2",
-                                                           opponent="Aurora", **row),
-                                                      dict(book="prizepicks", player="m0NESY + kyousuke + NiKo",  # combo
-                                                           team="Falcons", opponent="G2", **{**row, "line": 98.5})])
-    monkeypatch.setattr(lines, "underdog", lambda: [dict(book="underdog", player="woxic", team="Aurora Gaming",
-                                                         opponent="G2 Esports", **row)])
-    monkeypatch.setattr(lines, "sleeper", lambda: [])
-    monkeypatch.setattr(lines, "pickfinder", lambda: lines.MARKET.update({"g2|aurora": 0.45}) or [])
+    rematch, unpriced = ({**row, "start_time": f"2026-11-{d}T02:00:00Z"} for d in ("05", "12"))
+    monkeypatch.setattr(lines, "prizepicks", lambda: [dict(book="prizepicks", player="max", team="Alpha", opponent=o, **r)
+                                                      for o, r in (("Bravo", row), ("Bravo", rematch), ("Ghosts", row),
+                                                                   ("Bravo", unpriced))] +
+                        [dict(book="prizepicks", player="m0NESY + kyousuke + NiKo", team="Falcons", opponent="G2",  # combo
+                              **{**row, "line": 98.5})])
+    # Underdog's name for Bravo is neither bo3.gg's nor PickFinder's: the two players it lists under it say who it is
+    monkeypatch.setattr(lines, "underdog", lambda: [dict(book="underdog", player=p, team="Bravo Five",
+                                                         opponent="Alpha Gaming", **row) for p in ("p5", "p6")])
+    monkeypatch.setattr(lines, "sleeper", lambda: [dict(book="sleeper", player="p7", team="Bravo", opponent="Alpha",
+                                                        **{**row, "start_time": None})])  # no start time listed
+    market = [dict(player="max", team="Team Alpha", opponent="Bravo", start_time="2026-11-03T02:10:00Z", win=0.45),
+              dict(player="p5", team="Bravo", opponent="Team Alpha", start_time="2026-11-05T01:55:00Z", win=0.3),
+              dict(player="max", team="Alpha", opponent="Phantoms", start_time=row["start_time"], win=0.9)]  # unknown
+    monkeypatch.setattr(lines, "pickfinder", lambda: lines.MARKET.extend(market) or [])
     monkeypatch.setattr(lines.sys, "argv", ["lines"])
     monkeypatch.setenv("PICKFINDER_EMAIL", "me@example.com")  # a login set: PickFinder runs by default
     lines.main()
     hist = pd.read_csv(lines.HISTORY_CSV)
-    assert list(hist.player) == ["old", "huNter-", "woxic"] and hist.market_win_prob.isna().tolist() == [True, False, False]
-    assert pd.read_csv(lines.LINES_CSV).market_win_prob.round(2).tolist() == [0.45, 0.55]  # opponent's side: 1 - p
+    assert list(hist.player) == ["old", "max", "max", "max", "max", "p5", "p6", "p7"]
+    # Each match its own listing (the rematch's is Bravo's 30%), and the opponent's side gets 1 - p. Two unknown
+    # opponents are not the same team, a match a week on isn't priced by this one, and a line without a start
+    # time can't be placed.
+    got = pd.read_csv(lines.LINES_CSV)
+    assert got.market_win_prob.round(2).fillna(-1).tolist() == [0.45, 0.7, -1, -1, 0.55, 0.55, -1]
+    assert lines.market_lookup(got, "data/none.csv").isna().all()  # no bo3.gg data, no match: our Elo it is
