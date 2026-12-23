@@ -139,6 +139,8 @@ def test_train_then_predict(tmp_path, monkeypatch):
         dict(book="prizepicks", player="p1", team="Charlie", opponent="Delta", stat="kills", maps="1-2", line=20.5,
              start_time=when),
     ]).to_csv("data/lines.csv", index=False)
+    load = model.load  # bo3.gg's times at another precision than the lines' (pandas 3 parses s, ms or us)
+    monkeypatch.setattr(model, "load", lambda *a: load(*a).astype({"start_date": "datetime64[ms, UTC]"}))
     model.predict()
     picks = pd.read_csv("data/picks.csv").set_index(["player", "stat"])
     assert "sleeper" not in set(picks.book)  # not one of MY_BOOKS: hidden, but its line is listed beside the pick
@@ -183,6 +185,8 @@ def test_backtest_on_past_lines(tmp_path, monkeypatch, capsys):
         model.backtest()
         return pd.read_csv("data/backtest.csv").sort_values(["player", "match_start"]).reset_index(drop=True)
 
+    load = model.load  # bo3.gg's times at another precision than the lines'
+    monkeypatch.setattr(model, "load", lambda *a: load(*a).astype({"start_date": "datetime64[ms, UTC]"}))
     calls, resolve = [], model.resolve
     monkeypatch.setattr(model, "resolve", lambda *a: calls.append(1) or resolve(*a))
     early, bt = run(pd.Timedelta(minutes=-5)), run(pd.Timedelta(minutes=5))

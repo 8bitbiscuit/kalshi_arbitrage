@@ -107,7 +107,8 @@ def team_state(df, maps):
         for t in (r.team_id, r.opp_id):
             last_team.update(dict.fromkeys(roster.get((r.game_id, t), []), t))
         rows += [(r.team_id, r.start_date, r.map_name, a), (r.opp_id, r.start_date, r.map_name, b)]
-    ts = pd.DataFrame(rows, columns=["team_id", "start_date", "map_name", "elo"])
+    ts = pd.DataFrame(rows, columns=["team_id", "start_date", "map_name", "elo"]).astype(
+        {"start_date": df.start_date.dtype})  # rebuilt from Timestamps: pandas 2 makes them ns whatever df holds
     for m in maps:
         ts[f"pool_{m}"] = (ts.map_name == m).astype(float).groupby(ts.team_id).transform(
             lambda s: s.rolling(POOL, min_periods=1).sum())
@@ -120,7 +121,8 @@ def features(q, df):
     ts = team_state(df, maps)
     ps = player_state(df, maps, ts)
     opp = ts.rename(columns=lambda c: {"team_id": "opp_id", "elo": "elo_opp"}.get(c, c.replace("pool_", "opp_pool_")))
-    f = q.sort_values("start_date", kind="stable")
+    # pandas 3 keeps times at the precision it parsed (s, ms, us), and merge_asof won't join two different ones.
+    f = q.astype({"start_date": df.start_date.dtype}).sort_values("start_date", kind="stable")
     for right, by in ((ps, "player_id"), (ts, "team_id"), (opp, "opp_id")):
         f = pd.merge_asof(f, right, on="start_date", by=by, allow_exact_matches=False)
     f["kpr"] = f.kills_l20 / f.rounds_l20
@@ -493,7 +495,7 @@ def backtest(props_csv=PROPS_CSV, kind=MODEL, maps_csv=MAPS_CSV):
     df = load(maps_csv)
     props = pd.read_csv(props_csv)
     props = props[props.stat.isin(STATS) & (props.maps.astype(str) == "1-2")].reset_index(drop=True)
-    props["start_date"] = pd.to_datetime(props.start_time, utc=True, format="ISO8601")
+    props["start_date"] = pd.to_datetime(props.start_time, utc=True, format="ISO8601").astype(df.start_date.dtype)
     # The player's team is the one he played for in the series that settles the line, not the one his book's team
     # name points to now (a roster that has since moved on).
     props = resolve(props.dropna(subset=["start_date"]).reset_index(drop=True), df).drop(columns="team_id")
